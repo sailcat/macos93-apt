@@ -1,0 +1,98 @@
+From 364503fc57d2ecfc62cb3721a5702ec3624e2516 Mon Sep 17 00:00:00 2001
+From: MacOS93 G4 <g4@localhost>
+Date: Fri, 4 Dec 2026 02:07:50 -0700
+Subject: [PATCH] radeon: agp_bind_idle=1 waits for the GPU before AGP GART
+ changes
+
+A test switch. UniNorth's uninorth_insert_memory and _remove_memory end
+in uninorth_tlbflush, which invalidates the GART cache with no check
+that the bus is quiet. On the eMac G4 a 1024x768 16-bit Render test
+locks the GPU within seconds under AGP when frames queue up (the DDX
+then allocates a fresh GTT upload BO per frame, so the GART changes
+while the card reads through it); with the client synced to the GPU it
+runs clean. agp_bind_idle=1 waits for the GFX ring's last fence before
+ttm_agp_bind and ttm_agp_unbind (and destroy of a bound TT).
+---
+ drivers/gpu/drm/radeon/radeon.h     |  1 +
+ drivers/gpu/drm/radeon/radeon_drv.c |  4 ++++
+ drivers/gpu/drm/radeon/radeon_ttm.c | 16 ++++++++++++++++
+ 3 files changed, 21 insertions(+)
+
+diff --git a/drivers/gpu/drm/radeon/radeon.h b/drivers/gpu/drm/radeon/radeon.h
+index b9687a9..4bcd2d4 100644
+--- a/drivers/gpu/drm/radeon/radeon.h
++++ b/drivers/gpu/drm/radeon/radeon.h
+@@ -95,6 +95,7 @@ extern int radeon_dynclks;
+ extern int radeon_r4xx_atom;
+ extern int radeon_agpmode;
+ extern int radeon_agp_sba;
++extern int radeon_agp_bind_idle;
+ extern int radeon_vram_limit;
+ extern int radeon_gart_size;
+ extern int radeon_benchmarking;
+diff --git a/drivers/gpu/drm/radeon/radeon_drv.c b/drivers/gpu/drm/radeon/radeon_drv.c
+index d7a907d..1c22320 100644
+--- a/drivers/gpu/drm/radeon/radeon_drv.c
++++ b/drivers/gpu/drm/radeon/radeon_drv.c
+@@ -170,6 +170,10 @@ int radeon_agp_sba = -1;
+ MODULE_PARM_DESC(agp_sba, "AGP sideband addressing (0 = off, -1 = as the bridge allows)");
+ module_param_named(agp_sba, radeon_agp_sba, int, 0444);
+ 
++int radeon_agp_bind_idle;
++MODULE_PARM_DESC(agp_bind_idle, "Wait for the GPU to go idle before changing AGP GART entries (1 = on)");
++module_param_named(agp_bind_idle, radeon_agp_bind_idle, int, 0444);
++
+ MODULE_PARM_DESC(gartsize, "Size of PCIE/IGP gart to setup in megabytes (32, 64, etc., -1 = auto)");
+ module_param_named(gartsize, radeon_gart_size, int, 0600);
+ 
+diff --git a/drivers/gpu/drm/radeon/radeon_ttm.c b/drivers/gpu/drm/radeon/radeon_ttm.c
+index 3bc41ba..5be30fc 100644
+--- a/drivers/gpu/drm/radeon/radeon_ttm.c
++++ b/drivers/gpu/drm/radeon/radeon_ttm.c
+@@ -53,6 +53,18 @@
+ 
+ static void radeon_ttm_debugfs_init(struct radeon_device *rdev);
+ 
++#if IS_ENABLED(CONFIG_AGP)
++/* Apple's UniNorth bridge invalidates its whole GART cache on every insert and
++ * remove (uninorth_tlbflush), with no check that the bus is quiet. On the eMac
++ * G4 a queue of frames whose upload buffers come and go locks the GPU within
++ * seconds under AGP. agp_bind_idle=1: let the GPU finish first. */
++static void radeon_agp_wait_idle(struct radeon_device *rdev)
++{
++	if (radeon_agp_bind_idle && rdev->accel_working)
++		radeon_fence_wait_empty(rdev, RADEON_RING_TYPE_GFX_INDEX);
++}
++#endif
++
+ static int radeon_ttm_tt_bind(struct ttm_device *bdev, struct ttm_tt *ttm,
+ 			      struct ttm_resource *bo_mem);
+ static void radeon_ttm_tt_unbind(struct ttm_device *bdev, struct ttm_tt *ttm);
+@@ -621,6 +633,7 @@ static int radeon_ttm_tt_bind(struct ttm_device *bdev,
+ 					return -EINVAL;
+ 				}
+ 		}
++		radeon_agp_wait_idle(rdev);
+ 		return ttm_agp_bind(ttm, bo_mem);
+ 	}
+ #endif
+@@ -635,6 +648,7 @@ static void radeon_ttm_tt_unbind(struct ttm_device *bdev,
+ 	struct radeon_device *rdev = radeon_get_rdev(bdev);
+ 
+ 	if (rdev->flags & RADEON_IS_AGP) {
++		radeon_agp_wait_idle(rdev);
+ 		ttm_agp_unbind(ttm);
+ 		return;
+ 	}
+@@ -649,6 +663,8 @@ static void radeon_ttm_tt_destroy(struct ttm_device *bdev,
+ 	struct radeon_device *rdev = radeon_get_rdev(bdev);
+ 
+ 	if (rdev->flags & RADEON_IS_AGP) {
++		if (ttm_agp_is_bound(ttm))
++			radeon_agp_wait_idle(rdev);
+ 		ttm_agp_destroy(ttm);
+ 		return;
+ 	}
+-- 
+2.43.0
+

@@ -1,0 +1,23 @@
+Architectures: powerpc
+Codename: 9.3
+Components: main
+Date: Fri, 11 Dec 2026 11:00:26 +0000
+Label: Mac OS 9.3
+Origin: Mac OS 9.3
+Suite: 9.3
+MD5Sum:
+ fdc5efb66073b68aa6e5185d98a0879b              140 Release
+ 803e6ba714e193ed8620179813cf8fd2             3563 main/binary-powerpc/Packages
+ 5918117748ae4b287f2c3c5cac198276             1828 main/binary-powerpc/Packages.xz
+SHA1:
+ 10364de4132e6ca2265b8d18271b0a7882eea9e8              140 Release
+ cdd016275d77f270fd8110d28b69436067e84d1d             3563 main/binary-powerpc/Packages
+ 61cdba277117e29f06b84ee032564a3e4a16eb2e             1828 main/binary-powerpc/Packages.xz
+SHA256:
+ d522b55289ca1ba4ce3beddecd4a2792956ffa40c0764752a4f4ee170671fcd6              140 Release
+ 27ccb2a6667f3dd8b6de646dc25356615d26a8d683f52b732cdbb672d67a5106             3563 main/binary-powerpc/Packages
+ 3853bbe6fb7c9b831fbaa33ebe7c6ccc03d4b137702c9210f2ad2bc59a10cc5d             1828 main/binary-powerpc/Packages.xz
+SHA512:
+ abe04089ddd5536323877a3e562b6bccdea4ee2841d65e9f391b8afeb01c9757539a00d3701a8a030aca01e288d8ce7b4935bef17d46e23c7ed09d2fbef1ff2f              140 Release
+ 772fedf814a89793b4bb29ef252ad3cc3e42dcd58eb760f308edd0fd2d20dfa6d0613a4874c6a410f38b7cfd47f334859833175cf5980b22fd7178f70d007d09             3563 main/binary-powerpc/Packages
+ 55e17c276fbded99e8d28c7b4b296de56833505119826f3353a531771803431871f256004b775b822804f07bf73859e163920035c40d43ae616576a6de4c2a30             1828 main/binary-powerpc/Packages.xz

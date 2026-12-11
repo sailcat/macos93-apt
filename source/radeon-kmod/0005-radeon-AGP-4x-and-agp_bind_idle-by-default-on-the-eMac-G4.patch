@@ -1,0 +1,90 @@
+Subject: [PATCH] radeon: AGP 4x and agp_bind_idle by default on the eMac G4
+
+Upstream radeon runs AGP cards in PCI mode unless radeon.agpmode is set.
+On the eMac G4 (PowerMac6,4: an RV280 on UniNorth 2 AGP), AGP 4x is tested
+clean with this module's other patches (0001-0004) and the +g4.5 X driver:
+an overnight soak, 14 rounds, and GL with textures in AGP memory (Mac OS
+9.3-G4 test log, 2026-12-04). So the boot line no longer needs
+radeon.agpmode=4 radeon.agp_bind_idle=1:
+
+- agpmode's default is now -2, "not set": PCI as before, except AGP 4x on
+  an RV280 AGP card in a PowerMac6,4. radeon.agpmode=-1 still forces PCI
+  (a "safe graphics" boot entry), any other value is used as given.
+- agp_bind_idle's default is now -1: on whenever AGP is used.
+Both are resolved in radeon_check_arguments, before anything reads them,
+and the parameters then show the values in use (the X driver reads
+/sys/module/radeon/parameters/agpmode).
+
+A stock radeon module, after a kernel update, stays in PCI mode.
+---
+diff --git a/drivers/gpu/drm/radeon/radeon_device.c b/drivers/gpu/drm/radeon/radeon_device.c
+index cc03830..fb3dfd5 100644
+--- a/drivers/gpu/drm/radeon/radeon_device.c
++++ b/drivers/gpu/drm/radeon/radeon_device.c
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include <linux/efi.h>
++#include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/slab.h>
+@@ -1138,6 +1139,26 @@ static void radeon_check_arguments(struct radeon_device *rdev)
+ 	}
+ 	rdev->mc.gtt_size = (uint64_t)radeon_gart_size << 20;
+ 
++	/* Not set (-2): PCI, as upstream, except on the eMac G4 (PowerMac6,4: a
++	 * Radeon 9200 on UniNorth 2 AGP), where AGP 4x has been tested clean with
++	 * this module's AGP fixes (Mac OS 9.3-G4 test log, 2026-12-04). A stock
++	 * radeon module after a kernel update stays PCI; radeon.agpmode=-1 forces
++	 * PCI here too. */
++	if (radeon_agpmode == -2) {
++		radeon_agpmode = -1;
++#ifdef CONFIG_PPC
++		if ((rdev->flags & RADEON_IS_AGP) && rdev->family == CHIP_RV280 &&
++		    of_machine_is_compatible("PowerMac6,4")) {
++			radeon_agpmode = 4;
++			dev_info(rdev->dev,
++				 "eMac G4: AGP 4x by default (radeon.agpmode=-1 for PCI)\n");
++		}
++#endif
++	}
++	/* agp_bind_idle not set (-1): on whenever AGP is used */
++	if (radeon_agp_bind_idle < 0)
++		radeon_agp_bind_idle = (rdev->flags & RADEON_IS_AGP) && radeon_agpmode != -1;
++
+ 	/* AGP mode can only be -1, 1, 2, 4, 8 */
+ 	switch (radeon_agpmode) {
+ 	case -1:
+diff --git a/drivers/gpu/drm/radeon/radeon_drv.c b/drivers/gpu/drm/radeon/radeon_drv.c
+index 1c22320..81dce60 100644
+--- a/drivers/gpu/drm/radeon/radeon_drv.c
++++ b/drivers/gpu/drm/radeon/radeon_drv.c
+@@ -120,7 +120,7 @@ int radeon_no_wb;
+ int radeon_modeset = -1;
+ int radeon_dynclks = -1;
+ int radeon_r4xx_atom;
+-int radeon_agpmode = -1;
++int radeon_agpmode = -2; /* not set: see radeon_check_arguments */
+ int radeon_vram_limit;
+ int radeon_gart_size = -1; /* auto */
+ int radeon_benchmarking;
+@@ -163,15 +163,15 @@ module_param_named(r4xx_atom, radeon_r4xx_atom, int, 0444);
+ MODULE_PARM_DESC(vramlimit, "Restrict VRAM for testing, in megabytes");
+ module_param_named(vramlimit, radeon_vram_limit, int, 0600);
+ 
+-MODULE_PARM_DESC(agpmode, "AGP Mode (-1 == PCI)");
++MODULE_PARM_DESC(agpmode, "AGP Mode (-1 == PCI; not set: PCI, but AGP 4x on the eMac G4)");
+ module_param_named(agpmode, radeon_agpmode, int, 0444);
+ 
+ int radeon_agp_sba = -1;
+ MODULE_PARM_DESC(agp_sba, "AGP sideband addressing (0 = off, -1 = as the bridge allows)");
+ module_param_named(agp_sba, radeon_agp_sba, int, 0444);
+ 
+-int radeon_agp_bind_idle;
+-MODULE_PARM_DESC(agp_bind_idle, "Wait for the GPU to go idle before changing AGP GART entries (1 = on)");
++int radeon_agp_bind_idle = -1;
++MODULE_PARM_DESC(agp_bind_idle, "Wait for the GPU to go idle before changing AGP GART entries (1 = on, 0 = off, -1 = on when AGP is used)");
+ module_param_named(agp_bind_idle, radeon_agp_bind_idle, int, 0444);
+ 
+ MODULE_PARM_DESC(gartsize, "Size of PCIE/IGP gart to setup in megabytes (32, 64, etc., -1 = auto)");

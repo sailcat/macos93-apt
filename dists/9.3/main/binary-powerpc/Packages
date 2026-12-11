@@ -1,0 +1,74 @@
+Package: macos93-keyring
+Architecture: all
+Version: 1
+Priority: optional
+Section: misc
+Maintainer: Mac OS 9.3 <macos93@localhost>
+Filename: pool/main/m/macos93-keyring/macos93-keyring_1_all.deb
+Size: 1254
+MD5sum: 5f096abb9ccda640ec312408d383a151
+SHA1: 92da171f5c0dacfb2e27a788eaaceb4886a248c8
+SHA256: 0ae8066648058c7c3f7d8d0d895f14c1647444f5325045171ef0f926149eb03a
+SHA512: 449db49f18ca559c969262a50923c925ea22457add3a0e4a2450b93a896f2a23f9872e101940d783a1b8b9d5dcf7a74ad2d16aa853b1d236db646af13e000017
+Description: Mac OS 9.3 package signing key and apt source
+ The key that signs the Mac OS 9.3 repository, and the source that Software Update
+ installs our packages from.
+
+Package: macos93
+Architecture: powerpc
+Version: 9.3~a2+202612111056
+Priority: optional
+Section: x11
+Maintainer: Mac OS 9.3 <macos93@localhost>
+Installed-Size: 1328
+Depends: icewm, lightdm, lightdm-gtk-greeter, python3-gi, gir1.2-gtk-3.0, gir1.2-lightdm-1,
+ polkitd, fonts-dejavu-core, fonts-dejavu-extra, alsa-utils, x11-xkb-utils, xterm,
+ xdg-utils, libc6, libasound2t64, libx11-6, libxext6, libxtst6, libfreetype6
+Recommends: macos93-keyring, focuswriter, mtpaint
+Filename: pool/main/m/macos93/macos93_9.3~a2+202612111056_powerpc.deb
+Size: 333264
+MD5sum: c0c9dd8287386c9d9f4c51528ce0bc26
+SHA1: 6ba6b13e3545b1695fc1011e591739c09f1a6a61
+SHA256: 643c3cb28be1c031e22496f639b947b74cf5a64e0d1d9b8c73198f6e13a3bd1e
+SHA512: 230337b4238b75b16b9914af4068ded84b19635935d9984911c2e6053de5674317da67d9bb38b6de939d665eacf89a0a99704999d6605e61975540b36955848c
+Description: Mac OS 9.3 G4 Edition desktop
+ The 9.3 desktop on IceWM: Finder, the menu bar extras, the Control Panels, the
+ Platinum theme, sounds, About This Computer, Shut Down, the login window.
+
+Package: radeon-g4-modules-7.3.6+deb14-powerpc
+Architecture: powerpc
+Version: 8
+Priority: optional
+Section: kernel
+Maintainer: Mac OS 9.3-G4 <noreply@localhost>
+Installed-Size: 2808
+Depends: linux-image-7.3.6+deb14-powerpc, kmod, initramfs-tools
+Filename: pool/main/r/radeon-g4-modules-7.3.6+deb14-powerpc/radeon-g4-modules-7.3.6+deb14-powerpc_8_powerpc.deb
+Size: 619336
+MD5sum: 0436e760fc9818ea399bc8b5e0c734ee
+SHA1: c23b52b25d775319c5a36b76181aec1a2f81e3dd
+SHA256: 488d17cdba589d61f7d99681cc8a172d95bb6ab8afbbd5d7fe3de41e63fbc4b1
+SHA512: f34ed8afd7681cfd40324fc80e764139e7b4d14345c9ebe5d175260797e89b5d769f8c05ce6be4d81b57c5b35900cfcf76937593cebcf498932f287f87743a3a
+Description: radeon module for the eMac's Radeon 9200 under AGP (7.3.6+deb14-powerpc)
+ Debian's radeon driver with patches 0001-0008 of Mac OS 9.3-G4: AGP pages in low
+ memory, no dcbz on uncached AGP memory, AGP 4x on the eMac, and the GPU quiesced
+ before every GART change (UniNorth locks the GPU otherwise). Installs to
+ updates/, so Debian's module is back once this package is removed.
+
+Package: radeon-g4
+Architecture: powerpc
+Version: 8
+Priority: optional
+Section: kernel
+Maintainer: Mac OS 9.3 <macos93@localhost>
+Depends: linux-image-7.3.6+deb14-powerpc (= 7.3.6-1), radeon-g4-modules-7.3.6+deb14-powerpc (>= 8)
+Filename: pool/main/r/radeon-g4/radeon-g4_8_powerpc.deb
+Size: 654
+MD5sum: 3bd5fb8f9bbb356f6189f7f580ced74b
+SHA1: e5bd3dc57c8f6435245e906e6a1d500cb81de8a0
+SHA256: 847833aa873b46cfb9764833e3bcdaf6ef32a97549d905829da4f5ddeca80023
+SHA512: de3311b246a134e09a64c050757f120083cc0cf5e3e999dca3bd52b3b28689cc6b1955a3dcdeeeb87f244d0c0e3e9d7af395148f17560c39706ea6c4c014109d
+Description: Radeon 9200 on AGP for the eMac (metapackage)
+ Keeps the kernel and the patched radeon module (docs/research/agp-lockup.md) matched:
+ an update of one comes with the other.
+
