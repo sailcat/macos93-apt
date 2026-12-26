@@ -1,0 +1,223 @@
+From 2cb629d4b45b4653d2b2764855b4193b974ce2e8 Mon Sep 17 00:00:00 2001
+From: MacOS93 G4 <g4@localhost>
+Date: Fri, 4 Dec 2026 17:45:29 -0700
+Subject: [PATCH] radeon: AGP mode 2 by default, a bounded fence wait,
+ lockup_reset=0 on the eMac
+
+The eMac G4 hunt (Mac OS 9.3-G4 test log, 2026-12-04 16:31-17:38) showed
+that a UniNorth GART invalidate under AGP traffic locks the GPU (even
+with no entry changed; read-backs don't help), and that agp_bind_idle=2
+(ring_lock, fences, CP/RBBM/MC drain) keeps the bridge idle before every
+invalidate: clean through 1.4M GART changes, GL starts and 20,000
+invalidate pulses.
+
+- agp_bind_idle not set: 2 whenever AGP is used (was 1).
+- The GART path's fence wait is bounded (agp_fence_timeout_ms, default
+  1000): once, a fence never came with the GPU idle, and holding
+  ring_lock froze X and then the machine. On a timeout: log the fence
+  and CP state (sync_seq, last_seq, scratch, rptr/wptr, RBBM, MC, CSQ),
+  count it, then drain and invalidate as usual.
+- lockup_reset not set (-1): 0 on the eMac G4 under AGP (the reset hangs
+  the machine there), 1 elsewhere.
+- agp_stats defaults to 0 (counters stay in debugfs).
+---
+ drivers/gpu/drm/radeon/radeon.h        |  3 +++
+ drivers/gpu/drm/radeon/radeon_device.c | 17 +++++++++++--
+ drivers/gpu/drm/radeon/radeon_drv.c    | 12 ++++++---
+ drivers/gpu/drm/radeon/radeon_fence.c  | 20 +++++++++++++++
+ drivers/gpu/drm/radeon/radeon_ttm.c    | 35 ++++++++++++++++++++------
+ 5 files changed, 74 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/gpu/drm/radeon/radeon.h b/drivers/gpu/drm/radeon/radeon.h
+index af7453f..8e24bfc 100644
+--- a/drivers/gpu/drm/radeon/radeon.h
++++ b/drivers/gpu/drm/radeon/radeon.h
+@@ -98,6 +98,7 @@ extern int radeon_agp_sba;
+ extern int radeon_agp_bind_idle;
+ extern int radeon_agp_stats;
+ extern int radeon_lockup_reset;
++extern int radeon_agp_fence_timeout_ms;
+ extern int radeon_vram_limit;
+ extern int radeon_gart_size;
+ extern int radeon_benchmarking;
+@@ -399,6 +400,8 @@ long radeon_fence_wait_timeout(struct radeon_fence *fence, bool interruptible, l
+ int radeon_fence_wait(struct radeon_fence *fence, bool interruptible);
+ int radeon_fence_wait_next(struct radeon_device *rdev, int ring);
+ int radeon_fence_wait_empty(struct radeon_device *rdev, int ring);
++long radeon_fence_wait_empty_timeout(struct radeon_device *rdev, int ring,
++				     long timeout);
+ struct radeon_fence *radeon_fence_ref(struct radeon_fence *fence);
+ void radeon_fence_unref(struct radeon_fence **fence);
+ unsigned radeon_fence_count_emitted(struct radeon_device *rdev, int ring);
+diff --git a/drivers/gpu/drm/radeon/radeon_device.c b/drivers/gpu/drm/radeon/radeon_device.c
+index 572f55d..9e4605a 100644
+--- a/drivers/gpu/drm/radeon/radeon_device.c
++++ b/drivers/gpu/drm/radeon/radeon_device.c
+@@ -1155,9 +1155,22 @@ static void radeon_check_arguments(struct radeon_device *rdev)
+ 		}
+ #endif
+ 	}
+-	/* agp_bind_idle not set (-1): on whenever AGP is used */
++	/* agp_bind_idle not set (-1): mode 2 whenever AGP is used: ring_lock, the
++	 * GPU's fences and a CP/RBBM/MC drain before every GART change (UniNorth
++	 * locks up when its GART is invalidated under AGP traffic; Mac OS 9.3-G4
++	 * test log, 2026-12-04) */
+ 	if (radeon_agp_bind_idle < 0)
+-		radeon_agp_bind_idle = (rdev->flags & RADEON_IS_AGP) && radeon_agpmode != -1;
++		radeon_agp_bind_idle = ((rdev->flags & RADEON_IS_AGP) && radeon_agpmode != -1) ? 2 : 0;
++	/* lockup_reset not set (-1): on the eMac G4 under AGP, don't reset the GPU
++	 * after a lockup (the reset hangs the whole machine there) */
++	if (radeon_lockup_reset < 0) {
++		radeon_lockup_reset = 1;
++#ifdef CONFIG_PPC
++		if ((rdev->flags & RADEON_IS_AGP) && radeon_agpmode != -1 &&
++		    rdev->family == CHIP_RV280 && of_machine_is_compatible("PowerMac6,4"))
++			radeon_lockup_reset = 0;
++#endif
++	}
+ 
+ 	/* AGP mode can only be -1, 1, 2, 4, 8 */
+ 	switch (radeon_agpmode) {
+diff --git a/drivers/gpu/drm/radeon/radeon_drv.c b/drivers/gpu/drm/radeon/radeon_drv.c
+index 35dff9a..28945cf 100644
+--- a/drivers/gpu/drm/radeon/radeon_drv.c
++++ b/drivers/gpu/drm/radeon/radeon_drv.c
+@@ -171,17 +171,21 @@ MODULE_PARM_DESC(agp_sba, "AGP sideband addressing (0 = off, -1 = as the bridge
+ module_param_named(agp_sba, radeon_agp_sba, int, 0444);
+ 
+ int radeon_agp_bind_idle = -1;
+-MODULE_PARM_DESC(agp_bind_idle, "Before changing AGP GART entries: 0 = don't wait, 1 = wait for the GPU's fences, 2 = also hold the ring lock, 3 = also poll the UniNorth bridge until idle; -1 = 1 when AGP is used. Can be changed at run time.");
++MODULE_PARM_DESC(agp_bind_idle, "Before changing AGP GART entries: 0 = don't wait, 1 = wait for the GPU's fences, 2 = also hold the ring lock, 3 = also poll the UniNorth bridge until idle; -1 = 2 when AGP is used. Can be changed at run time.");
+ module_param_named(agp_bind_idle, radeon_agp_bind_idle, int, 0644);
+ 
+-int radeon_agp_stats = 60;
++int radeon_agp_stats;
+ MODULE_PARM_DESC(agp_stats, "Under AGP, log the GART counters at most every N seconds when the GART changes (0 = never)");
+ module_param_named(agp_stats, radeon_agp_stats, int, 0644);
+ 
+-int radeon_lockup_reset = 1;
+-MODULE_PARM_DESC(lockup_reset, "After a GPU lockup: 1 = reset the GPU (upstream), 0 = log and leave the GPU dead, so the machine stays up");
++int radeon_lockup_reset = -1;
++MODULE_PARM_DESC(lockup_reset, "After a GPU lockup: 1 = reset the GPU (upstream), 0 = log and leave the GPU dead, so the machine stays up; -1 = 0 on the eMac G4 under AGP (where the reset hangs the machine), else 1");
+ module_param_named(lockup_reset, radeon_lockup_reset, int, 0644);
+ 
++int radeon_agp_fence_timeout_ms = 1000;
++MODULE_PARM_DESC(agp_fence_timeout_ms, "AGP GART changes: give up waiting for the GPU's fences after this long (ms), log the GPU state and go on");
++module_param_named(agp_fence_timeout_ms, radeon_agp_fence_timeout_ms, int, 0644);
++
+ MODULE_PARM_DESC(gartsize, "Size of PCIE/IGP gart to setup in megabytes (32, 64, etc., -1 = auto)");
+ module_param_named(gartsize, radeon_gart_size, int, 0600);
+ 
+diff --git a/drivers/gpu/drm/radeon/radeon_fence.c b/drivers/gpu/drm/radeon/radeon_fence.c
+index 2998655..cae2c21 100644
+--- a/drivers/gpu/drm/radeon/radeon_fence.c
++++ b/drivers/gpu/drm/radeon/radeon_fence.c
+@@ -634,6 +634,26 @@ int radeon_fence_wait_empty(struct radeon_device *rdev, int ring)
+ 	return 0;
+ }
+ 
++/**
++ * radeon_fence_wait_empty_timeout - radeon_fence_wait_empty with a time limit
++ *
++ * Returns > 0 if every fence on the ring has signalled, 0 on a timeout,
++ * -EDEADLK if a reset is needed, another negative error otherwise. For the AGP
++ * GART path (radeon_ttm.c), which waits under ring_lock: a fence that never
++ * comes while the GPU is idle (seen once on the eMac G4) mustn't hold
++ * ring_lock, and so X, forever.
++ */
++long radeon_fence_wait_empty_timeout(struct radeon_device *rdev, int ring,
++				     long timeout)
++{
++	uint64_t seq[RADEON_NUM_RINGS] = {};
++
++	seq[ring] = rdev->fence_drv[ring].sync_seq[ring];
++	if (!seq[ring])
++		return 1;
++	return radeon_fence_wait_seq_timeout(rdev, seq, false, timeout);
++}
++
+ /**
+  * radeon_fence_ref - take a ref on a fence
+  *
+diff --git a/drivers/gpu/drm/radeon/radeon_ttm.c b/drivers/gpu/drm/radeon/radeon_ttm.c
+index 6dd9b7c..ce57431 100644
+--- a/drivers/gpu/drm/radeon/radeon_ttm.c
++++ b/drivers/gpu/drm/radeon/radeon_ttm.c
+@@ -111,7 +111,7 @@ static struct radeon_agp_gart_stats {
+ 	atomic_long_t samples, busy_entry, busy_after_wait, busy_after_inv;
+ 	atomic_long_t gpu_busy_entry, work_arrived;
+ 	atomic_long_t poll_timeouts, drain_spins, drain_timeouts;
+-	atomic_long_t deadlk, gui_active, bad_entry, out_range;
++	atomic_long_t deadlk, gui_active, bad_entry, out_range, fence_timeouts;
+ 	atomic_t max_poll_us, max_drain_us, status_or, last_status;
+ 	atomic64_t last_inv_ns;
+ 	struct radeon_agp_hist hist[AGP_HIST];
+@@ -193,10 +193,11 @@ static void radeon_agp_gart_log(struct radeon_device *rdev, u64 now, bool force)
+ 		ops[i] = atomic_long_read(&agp_gs.ops[i]);
+ 	busy = atomic_long_read(&agp_gs.busy_entry);
+ 	dev_info(rdev->dev,
+-		 "agp gart: last %llu s: bind %ld unbind %ld destroy %ld bridge_busy %ld; totals: bind %ld unbind %ld destroy %ld pages %ld noop %ld/%ld; bridge busy entry %ld after_wait %ld after_inv %ld of %ld; gpu_busy_entry %ld work_arrived %ld; poll_timeouts %ld max_poll %d us; drain %ld timeouts %ld max %d us; deadlk %ld gui_active %ld bad_entry %ld out_range %ld status_or %08x; mode %d\n",
++		 "agp gart: last %llu s: bind %ld unbind %ld destroy %ld bridge_busy %ld; fence_timeouts %ld; totals: bind %ld unbind %ld destroy %ld pages %ld noop %ld/%ld; bridge busy entry %ld after_wait %ld after_inv %ld of %ld; gpu_busy_entry %ld work_arrived %ld; poll_timeouts %ld max_poll %d us; drain %ld timeouts %ld max %d us; deadlk %ld gui_active %ld bad_entry %ld out_range %ld status_or %08x; mode %d\n",
+ 		 div_u64(dt, NSEC_PER_SEC),
+ 		 ops[0] - agp_gs.logged_ops[0], ops[1] - agp_gs.logged_ops[1],
+ 		 ops[2] - agp_gs.logged_ops[2], busy - agp_gs.logged_busy,
++		 atomic_long_read(&agp_gs.fence_timeouts),
+ 		 ops[0], ops[1], ops[2], atomic_long_read(&agp_gs.pages),
+ 		 atomic_long_read(&agp_gs.noop_bind), atomic_long_read(&agp_gs.noop_unbind),
+ 		 busy, atomic_long_read(&agp_gs.busy_after_wait),
+@@ -257,7 +258,7 @@ static void radeon_agp_gart_before(struct radeon_device *rdev,
+ 
+ 	if (c->mode >= 1 && rdev->accel_working &&
+ 	    rdev->ring[RADEON_RING_TYPE_GFX_INDEX].ready) {
+-		int r;
++		long r;
+ 
+ 		if (c->mode >= 2) {
+ 			mutex_lock(&rdev->ring_lock);
+@@ -265,12 +266,31 @@ static void radeon_agp_gart_before(struct radeon_device *rdev,
+ 		}
+ 		/* without ring_lock this is 0004's wait: new work may start
+ 		 * before the invalidate */
+-		r = radeon_fence_wait_empty(rdev, RADEON_RING_TYPE_GFX_INDEX);
+-		if (r == -EDEADLK)	/* a reset is pending: don't hand TTM a
+-					 * ww-mutex error; carry on unprotected */
++		r = radeon_fence_wait_empty_timeout(rdev, RADEON_RING_TYPE_GFX_INDEX,
++				msecs_to_jiffies(max(READ_ONCE(radeon_agp_fence_timeout_ms), 1)));
++		if (r == 0) {
++			/* a fence that doesn't come: log what the GPU says and
++			 * go on to the drain and the bridge check rather than
++			 * hold ring_lock (and X) forever */
++			int g = RADEON_RING_TYPE_GFX_INDEX;
++
++			atomic_long_inc(&agp_gs.fence_timeouts);
++			dev_warn_ratelimited(rdev->dev,
++				"agp gart: fence wait timed out: sync_seq %llx last_seq %llx scratch %08x, cp rptr %08x wptr %08x (ring wptr %08x), rbbm %08x, mc_status %08x, csq_stat %08x\n",
++				rdev->fence_drv[g].sync_seq[g],
++				(u64)atomic64_read(&rdev->fence_drv[g].last_seq),
++				RREG32(rdev->fence_drv[g].scratch_reg),
++				RREG32(RADEON_CP_RB_RPTR), RREG32(RADEON_CP_RB_WPTR),
++				rdev->ring[g].wptr, RREG32(RADEON_RBBM_STATUS),
++				RREG32(RADEON_MC_STATUS), RREG32(RADEON_CP_CSQ_STAT));
++			waited = true;
++		} else if (r < 0) {
++			/* -EDEADLK, a reset is pending: don't hand TTM a
++			 * ww-mutex error; carry on unprotected */
+ 			atomic_long_inc(&agp_gs.deadlk);
+-		else
++		} else {
+ 			waited = true;
++		}
+ 		if (waited && (RREG32(RADEON_RBBM_STATUS) & RADEON_RBBM_ACTIVE))
+ 			atomic_long_inc(&agp_gs.gui_active);
+ 		if (waited && c->mode >= 2) {
+@@ -445,6 +465,7 @@ static int radeon_agp_gart_show(struct seq_file *m, void *unused)
+ 		   atomic_long_read(&agp_gs.poll_timeouts), atomic_read(&agp_gs.max_poll_us),
+ 		   atomic_long_read(&agp_gs.drain_spins),
+ 		   atomic_long_read(&agp_gs.drain_timeouts), atomic_read(&agp_gs.max_drain_us));
++	seq_printf(m, "fence_timeouts %ld\n", atomic_long_read(&agp_gs.fence_timeouts));
+ 	seq_printf(m, "deadlk %ld\ngui_active_after_wait %ld\n",
+ 		   atomic_long_read(&agp_gs.deadlk), atomic_long_read(&agp_gs.gui_active));
+ 	seq_printf(m, "bad_entry %ld\nout_range %ld\nstatus_ever %08x\nlast_status %08x\n",
+-- 
+2.43.0
+

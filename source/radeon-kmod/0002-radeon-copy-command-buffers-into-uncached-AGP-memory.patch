@@ -1,0 +1,37 @@
+From d5b5e278f15e42c25bba12d2b085f6c1ac853df8 Mon Sep 17 00:00:00 2001
+From: MacOS93 G4 <g4@localhost>
+Date: Fri, 4 Dec 2026 00:57:08 -0700
+Subject: [PATCH 2/2] radeon: copy command buffers into uncached AGP memory without
+ dcbz
+
+Under AGP the IB lives in uncached GTT memory. radeon_cs_ib_fill copied
+it in with memcpy, whose dcbz on 32-bit PowerPC takes an alignment
+exception for every 32-byte line (WARNING align.c:343 from Xorg's
+radeon_cs_ioctl on the eMac G4), each one emulated by the kernel. With
+AGP the IB chunk is always in kdata already (radeon_cs_parser_init), so
+use memcpy_toio there.
+---
+ drivers/gpu/drm/radeon/radeon_cs.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/radeon/radeon_cs.c b/drivers/gpu/drm/radeon/radeon_cs.c
+index 2db819a..f7ed2ef 100644
+--- a/drivers/gpu/drm/radeon/radeon_cs.c
++++ b/drivers/gpu/drm/radeon/radeon_cs.c
+@@ -658,7 +658,12 @@ static int radeon_cs_ib_fill(struct radeon_device *rdev, struct radeon_cs_parser
+ 		return r;
+ 	}
+ 	parser->ib.length_dw = ib_chunk->length_dw;
+-	if (ib_chunk->kdata)
++	if (ib_chunk->kdata && (rdev->flags & RADEON_IS_AGP))
++		/* the IB is mapped uncached under AGP: memcpy's dcbz would take an
++		 * alignment exception for every cache line on 32-bit PowerPC */
++		memcpy_toio((void __iomem *)parser->ib.ptr, ib_chunk->kdata,
++			    ib_chunk->length_dw * 4);
++	else if (ib_chunk->kdata)
+ 		memcpy(parser->ib.ptr, ib_chunk->kdata, ib_chunk->length_dw * 4);
+ 	else if (copy_from_user(parser->ib.ptr, ib_chunk->user_ptr, ib_chunk->length_dw * 4))
+ 		return -EFAULT;
+-- 
+2.43.0
+

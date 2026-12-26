@@ -1,0 +1,33 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: powerpc
+Codename: 9.3
+Components: main
+Date: Sat, 26 Dec 2026 08:39:56 +0000
+Label: Mac OS 9.3
+Origin: Mac OS 9.3
+Suite: 9.3
+MD5Sum:
+ 91d110fde86e466d0d82bf1432ad6f67              140 Release
+ e92b9bcc824a81e61f5053cea69aa2a5             3642 main/binary-powerpc/Packages
+ dd1e4ca2e2da213fb5a1790a14671502             1864 main/binary-powerpc/Packages.xz
+SHA1:
+ f5e33f320356500abff3986d54e178ac24737e08              140 Release
+ eca1f6ed181c57bd84ccc326b4953ac001334dd1             3642 main/binary-powerpc/Packages
+ a5808639abc2dc0fb6824d8ceb16df2c58cb98e9             1864 main/binary-powerpc/Packages.xz
+SHA256:
+ 7f5b1bb287e1f704e64586d2d4edbcb13fd6a61bbaa15c4398fd7d9a520258fb              140 Release
+ 8e5b83ebd824b936d61b9e6153d869c882587b4d7d50b39d610cedfba4fc5b8d             3642 main/binary-powerpc/Packages
+ d3ad7e5b322e910c96f7b236bbf69ee1b42da30bc8f61ba3dbcbf429789eb167             1864 main/binary-powerpc/Packages.xz
+SHA512:
+ 9298c80b4c3773773769d78e915d89fc66e157a77ea54ef60c0abdc021dad281e92d1c903e5020b2bee2449cca6344fcf740dcf5e9a95cc5b00c56f0a09d7aa2              140 Release
+ bfb4ec29091fd2407df48c437c753b61af1639927d350e94dfe4fce40009734ebedd091fe9fd7adb3abc827d935ad87467dd3da3faab636a2be71815a0ba1f99             3642 main/binary-powerpc/Packages
+ 69915697e66ff298aaac21af2d21d810ed88f9b82ca033c97e79dc22b198735afdd86211e9933ae4b7114fcf2c75e3736d2805a16f5ca9d3e567bba4e1b8f66f             1864 main/binary-powerpc/Packages.xz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQQ7pEvb5thN4KbS0V9YJ80gEFaaOQUCay99XAAKCRBYJ80gEFaa
+Of9WAP43fmDPQLE0CifkRelJtIWdNXce0/FTgr26pYKLrFQaSwEA/1TwPaCI9leu
+QvPTDh+WGz5OQNkaePj4oYfbt17SrgM=
+=5MDI
+-----END PGP SIGNATURE-----

@@ -1,0 +1,478 @@
+From 35cd66616a6a501f8126da6af007c45e69be2d53 Mon Sep 17 00:00:00 2001
+From: MacOS93 G4 <g4@localhost>
+Date: Wed, 9 Dec 2026 00:35:34 -0700
+Subject: [PATCH] radeon: AGP GART wait under ring_lock: wait while the GPU
+ works, never invalidate it busy
+
+On the eMac G4 (Mac OS 9.3-G4 test log, 2026-12-09) 0007's bounded fence
+wait timed out 44 times under a GL program that queued over a second of
+GPU work: the GPU was busy, not lost (rptr < wptr, GUI_ACTIVE, fences
+advancing). 0007 then drained for 2 ms and invalidated the GART with the
+GPU still busy, the condition the 2026-12-04 hunt showed locks the GPU.
+
+With agp_bind_idle 2/3 (ring_lock held, so no new work can be queued),
+the GART is invalidated only with the GPU idle, or after a "hung"
+verdict, never because it is merely slow:
+
+- Wait in slices of agp_fence_timeout_ms (1000), processing the fences
+  after each (reads the scratch register, so a missed interrupt can't
+  look like no progress). Progress (a fence, or the CP's read pointer
+  moving) keeps the wait going; ring_lock means the queue only shrinks.
+- After every fence: 0007's 2 ms drain, then usleep polls up to
+  agp_drain_max_ms (200) a round. Still busy: round again, never to the
+  invalidate.
+- Idle with a fence missing (checked twice): a lost fence, logged and
+  counted; the invalidate goes ahead (the GPU is idle).
+- Hung: the driver's lockup detector (needs_reset), or no progress at
+  all with the GPU busy for lockup_timeout (1000 ms at least; 10 s if
+  lockup_timeout is 0), which also covers what the detector can't see
+  (the CP stopped with the 3D engine idle, no fence outstanding).
+  Reported once with 0007's lockup dump; until the GPU is idle again,
+  later waits give up after one slice, quietly.
+- debugfs radeon_agp_gart: slow_waits, max_wait_ms, drain_long,
+  max_drain_long_ms, drain_busy, lost_fences, stalls, busy_at_inv (the
+  GPU busy at the invalidate outside a hung verdict: must stay 0),
+  max_hold_ms (the longest ring_lock hold here).
+- debugfs radeon_agp_fence_test (root): "lost" files the next (idle)
+  wait as a lost fence; "slow" makes the next wait with work queued use
+  10 ms slices. The hung branch isn't faked.
+- Slow waits: one summary line a minute at most.
+
+agp_bind_idle 1 (no ring_lock) keeps 0007's single bounded wait.
+---
+ drivers/gpu/drm/radeon/radeon.h     |   1 +
+ drivers/gpu/drm/radeon/radeon_drv.c |   6 +-
+ drivers/gpu/drm/radeon/radeon_ttm.c | 315 +++++++++++++++++++++++++---
+ 3 files changed, 296 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/gpu/drm/radeon/radeon.h b/drivers/gpu/drm/radeon/radeon.h
+index 8e24bfc..4626123 100644
+--- a/drivers/gpu/drm/radeon/radeon.h
++++ b/drivers/gpu/drm/radeon/radeon.h
+@@ -99,6 +99,7 @@ extern int radeon_agp_bind_idle;
+ extern int radeon_agp_stats;
+ extern int radeon_lockup_reset;
+ extern int radeon_agp_fence_timeout_ms;
++extern int radeon_agp_drain_max_ms;
+ extern int radeon_vram_limit;
+ extern int radeon_gart_size;
+ extern int radeon_benchmarking;
+diff --git a/drivers/gpu/drm/radeon/radeon_drv.c b/drivers/gpu/drm/radeon/radeon_drv.c
+index 28945cf..e721767 100644
+--- a/drivers/gpu/drm/radeon/radeon_drv.c
++++ b/drivers/gpu/drm/radeon/radeon_drv.c
+@@ -183,9 +183,13 @@ MODULE_PARM_DESC(lockup_reset, "After a GPU lockup: 1 = reset the GPU (upstream)
+ module_param_named(lockup_reset, radeon_lockup_reset, int, 0644);
+ 
+ int radeon_agp_fence_timeout_ms = 1000;
+-MODULE_PARM_DESC(agp_fence_timeout_ms, "AGP GART changes: give up waiting for the GPU's fences after this long (ms), log the GPU state and go on");
++MODULE_PARM_DESC(agp_fence_timeout_ms, "AGP GART changes: look at the GPU this often (ms) while waiting for its fences; with agp_bind_idle 2/3 the wait goes on while the GPU works, with 1 it gives up after one such period");
+ module_param_named(agp_fence_timeout_ms, radeon_agp_fence_timeout_ms, int, 0644);
+ 
++int radeon_agp_drain_max_ms = 200;
++MODULE_PARM_DESC(agp_drain_max_ms, "AGP GART changes (agp_bind_idle 2/3): after the fences, wait up to this long (ms) at a time for the CP, 3D engine and memory controller to go idle");
++module_param_named(agp_drain_max_ms, radeon_agp_drain_max_ms, int, 0644);
++
+ MODULE_PARM_DESC(gartsize, "Size of PCIE/IGP gart to setup in megabytes (32, 64, etc., -1 = auto)");
+ module_param_named(gartsize, radeon_gart_size, int, 0600);
+ 
+diff --git a/drivers/gpu/drm/radeon/radeon_ttm.c b/drivers/gpu/drm/radeon/radeon_ttm.c
+index ce57431..5a5cde5 100644
+--- a/drivers/gpu/drm/radeon/radeon_ttm.c
++++ b/drivers/gpu/drm/radeon/radeon_ttm.c
+@@ -112,7 +112,13 @@ static struct radeon_agp_gart_stats {
+ 	atomic_long_t gpu_busy_entry, work_arrived;
+ 	atomic_long_t poll_timeouts, drain_spins, drain_timeouts;
+ 	atomic_long_t deadlk, gui_active, bad_entry, out_range, fence_timeouts;
++	/* 0008: the locked wait's verdicts */
++	atomic_long_t slow_waits, drain_long, drain_busy, lost_fences, stalls;
++	atomic_long_t busy_at_inv, mc_busy_at_inv, slow_since;
+ 	atomic_t max_poll_us, max_drain_us, status_or, last_status;
++	atomic_t max_wait_ms, max_hold_ms, max_drain_long_ms, max_wait_since;
++	atomic64_t last_summary_ns;
++	atomic_t fence_test;	/* debugfs radeon_agp_fence_test: 1 lost, 2 slow */
+ 	atomic64_t last_inv_ns;
+ 	struct radeon_agp_hist hist[AGP_HIST];
+ 	unsigned int hist_next;
+@@ -131,6 +137,7 @@ struct radeon_agp_ctx {
+ 	unsigned long pages;
+ 	bool locked, gpu_busy;
+ 	u32 st_before;
++	u64 t_lock;		/* when ring_lock was taken (ns) */
+ };
+ 
+ static struct pci_dev *agp_uninorth;	/* the host bridge, or NULL */
+@@ -229,6 +236,225 @@ static bool radeon_agp_gpu_busy(struct radeon_device *rdev)
+ 	       (u64)atomic64_read(&rdev->fence_drv[r].last_seq);
+ }
+ 
++/* The GPU as the registers say: the CP has fetched the whole ring, the 3D
++ * engine is idle and so is the memory controller. */
++static bool radeon_agp_hw_idle(struct radeon_device *rdev)
++{
++	return RREG32(RADEON_CP_RB_RPTR) == RREG32(RADEON_CP_RB_WPTR) &&
++	       !(RREG32(RADEON_RBBM_STATUS) & RADEON_RBBM_ACTIVE) &&
++	       (RREG32(RADEON_MC_STATUS) & RADEON_MC_IDLE);
++}
++
++/* 0007's state line, with what happened in front. Rate-limited, except for
++ * the stalled verdicts (once per stall, so never a flood). */
++static void radeon_agp_fence_state(struct radeon_device *rdev, const char *what,
++				   unsigned int ms, bool always)
++{
++	int g = RADEON_RING_TYPE_GFX_INDEX;
++	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 10);
++
++	if (!always && !__ratelimit(&rs))
++		return;
++	dev_warn(rdev->dev,
++		"agp gart: %s after %u ms: sync_seq %llx last_seq %llx scratch %08x, cp rptr %08x wptr %08x (ring wptr %08x), rbbm %08x, mc_status %08x, csq_stat %08x\n",
++		what, ms, rdev->fence_drv[g].sync_seq[g],
++		(u64)atomic64_read(&rdev->fence_drv[g].last_seq),
++		RREG32(rdev->fence_drv[g].scratch_reg),
++		RREG32(RADEON_CP_RB_RPTR), RREG32(RADEON_CP_RB_WPTR),
++		rdev->ring[g].wptr, RREG32(RADEON_RBBM_STATUS),
++		RREG32(RADEON_MC_STATUS), RREG32(RADEON_CP_CSQ_STAT));
++}
++
++static unsigned int radeon_agp_ms_since(u64 t0)
++{
++	return (unsigned int)min_t(u64, div_u64(ktime_get_ns() - t0, NSEC_PER_MSEC), UINT_MAX);
++}
++
++/* No progress (no fence, the CP's read pointer still) for this long with the
++ * GPU busy: hung. The driver's own lockup rule (r100_gpu_is_lockup: rptr
++ * stuck for lockup_timeout), applied also where that detector can't rule:
++ * the CP stopped with the 3D engine idle, the MC never idle, no fence left
++ * outstanding, or lockup_timeout 0. */
++static unsigned int radeon_agp_stall_ms(void)
++{
++	int t = READ_ONCE(radeon_lockup_timeout);
++
++	return t > 0 ? max(t, 1000) : 10000;
++}
++
++/* A stall was reported and the GPU hasn't been idle since: later waits don't
++ * report it again, and give up after one slice instead of the whole stall
++ * time, so a hung GPU doesn't hold X for seconds at every GART change. */
++static bool agp_stalled;
++
++/*
++ * 0008: the wait before a GART change under ring_lock (agp_bind_idle 2/3).
++ * The GART is invalidated with the GPU idle, or after a "hung" verdict: the
++ * driver's lockup detector (needs_reset), or no progress at all for the
++ * lockup time (radeon_agp_stall_ms). Never because the GPU is merely slow
++ * (Mac OS 9.3-G4, docs/research/kmod-0008-plan.md). ring_lock is held, so
++ * sync_seq can't grow: a working GPU finishes. Returns true if the GPU was
++ * waited for (idle; a lost fence with the GPU idle), false on a hung
++ * verdict (0007's "carry on unprotected").
++ */
++static bool radeon_agp_locked_wait(struct radeon_device *rdev)
++{
++	int g = RADEON_RING_TYPE_GFX_INDEX;
++	int test = atomic_xchg(&agp_gs.fence_test, 0);
++	u64 t0 = ktime_get_ns(), t_prog = t0;
++	u64 seq_prog = (u64)atomic64_read(&rdev->fence_drv[g].last_seq);
++	u32 rptr_prog = RREG32(RADEON_CP_RB_RPTR);
++	unsigned int stall_ms = READ_ONCE(agp_stalled) ?
++		max(READ_ONCE(radeon_agp_fence_timeout_ms), 1) : radeon_agp_stall_ms();
++	bool slow = false, lost = false, drain_said = false, sticky = false;
++	const char *verdict = NULL;
++	unsigned int ms;
++	long r;
++
++	/* "slow" needs work queued to show anything: keep it for a wait that has */
++	if (test == 2 && READ_ONCE(rdev->fence_drv[g].sync_seq[g]) ==
++	    (u64)atomic64_read(&rdev->fence_drv[g].last_seq)) {
++		atomic_cmpxchg(&agp_gs.fence_test, 0, 2);
++		test = 0;
++	}
++
++	for (;;) {
++		int slice = test == 2 ? 10 : max(READ_ONCE(radeon_agp_fence_timeout_ms), 1);
++		u64 seq;
++		u32 rptr;
++
++		r = radeon_fence_wait_empty_timeout(rdev, g, msecs_to_jiffies(slice));
++		if (r < 0) {			/* needs_reset: the detector ruled */
++			verdict = "stalled: the GPU lockup detector fired";
++			sticky = true;
++			break;
++		}
++		if (r == 0) {
++			/* reads the scratch register itself: a missed interrupt
++			 * can't look like "no progress" */
++			radeon_fence_process(rdev, g);
++			slow = true;
++		}
++		/* progress: a fence, or the CP fetching */
++		seq = (u64)atomic64_read(&rdev->fence_drv[g].last_seq);
++		rptr = RREG32(RADEON_CP_RB_RPTR);
++		if (seq != seq_prog || rptr != rptr_prog) {
++			seq_prog = seq;
++			rptr_prog = rptr;
++			t_prog = ktime_get_ns();
++		}
++
++		if (READ_ONCE(rdev->fence_drv[g].sync_seq[g]) == seq) {
++			/* every fence done: the drain (the fence's scratch
++			 * write isn't the ring's end) */
++			int us = 0;
++			bool idle;
++
++			if (RREG32(RADEON_RBBM_STATUS) & RADEON_RBBM_ACTIVE)
++				atomic_long_inc(&agp_gs.gui_active);
++			/* one sample decides: MC_STATUS's idle bit blinks (the
++			 * display's reads), so a second look can differ */
++			while (!(idle = radeon_agp_hw_idle(rdev)) && us < CP_DRAIN_MAX_US) {
++				udelay(1);
++				us++;
++			}
++			if (us) {
++				atomic_long_inc(&agp_gs.drain_spins);
++				radeon_agp_max(&agp_gs.max_drain_us, us);
++				if (us >= CP_DRAIN_MAX_US)
++					atomic_long_inc(&agp_gs.drain_timeouts);
++			}
++			if (!idle) {
++				u64 d0 = ktime_get_ns();
++				unsigned int dmax = max(READ_ONCE(radeon_agp_drain_max_ms), 1);
++
++				while (!(idle = radeon_agp_hw_idle(rdev)) &&
++				       radeon_agp_ms_since(d0) < dmax)
++					usleep_range(50, 100);
++				if (idle) {
++					atomic_long_inc(&agp_gs.drain_long);
++					radeon_agp_max(&agp_gs.max_drain_long_ms,
++						       radeon_agp_ms_since(d0));
++				}
++			}
++			if (idle)
++				break;		/* the one way to the invalidate */
++			/* every fence done and the GPU still busy: unexpected.
++			 * Never invalidate from here: go round again (each round
++			 * sleeps agp_drain_max_ms), until it goes idle or the
++			 * stall verdict below */
++			if (!drain_said) {
++				atomic_long_inc(&agp_gs.drain_busy);
++				radeon_agp_fence_state(rdev, "drain still busy",
++						       radeon_agp_ms_since(t0), false);
++				drain_said = true;
++			}
++		} else if (r == 0 && radeon_agp_hw_idle(rdev)) {
++			/* idle, and the fence hasn't come: look once more (it
++			 * may have landed just now), then it's p2's lost fence.
++			 * The GPU is idle, so the invalidate is safe. */
++			radeon_fence_process(rdev, g);
++			if (READ_ONCE(rdev->fence_drv[g].sync_seq[g]) !=
++			    (u64)atomic64_read(&rdev->fence_drv[g].last_seq) &&
++			    radeon_agp_hw_idle(rdev)) {
++				lost = true;
++				break;
++			}
++			continue;
++		}
++
++		/* busy: a verdict only from the detector or no progress at all */
++		if (READ_ONCE(rdev->needs_reset)) {
++			verdict = "stalled: the GPU lockup detector fired";
++			sticky = true;
++			break;
++		}
++		if (radeon_agp_ms_since(t_prog) >= stall_ms) {
++			verdict = "stalled: no progress with the GPU busy";
++			break;
++		}
++	}
++
++	ms = radeon_agp_ms_since(t0);
++	if (verdict) {
++		/* the GPU is hung: 0007's "carry on unprotected", reported once */
++		if (sticky)
++			atomic_long_inc(&agp_gs.deadlk);
++		atomic_long_inc(&agp_gs.stalls);
++		if (!READ_ONCE(agp_stalled)) {
++			WRITE_ONCE(agp_stalled, true);
++			radeon_agp_fence_state(rdev, verdict, ms, true);
++			radeon_agp_gart_lockup_report(rdev);
++		}
++		return false;
++	}
++	WRITE_ONCE(agp_stalled, false);
++	if (test == 1 && !lost)
++		lost = true;	/* the test: file this (idle) wait as a lost fence */
++	if (lost) {
++		atomic_long_inc(&agp_gs.lost_fences);
++		atomic_long_inc(&agp_gs.fence_timeouts);
++		radeon_agp_fence_state(rdev, test == 1 ? "lost fence (test)" : "lost fence",
++				       ms, false);
++	}
++	if (slow) {
++		u64 now = ktime_get_ns(), last;
++
++		atomic_long_inc(&agp_gs.slow_waits);
++		atomic_long_inc(&agp_gs.slow_since);
++		radeon_agp_max(&agp_gs.max_wait_ms, (int)min(ms, (unsigned int)INT_MAX));
++		radeon_agp_max(&agp_gs.max_wait_since, (int)min(ms, (unsigned int)INT_MAX));
++		last = (u64)atomic64_read(&agp_gs.last_summary_ns);
++		if (now - last >= 60ULL * NSEC_PER_SEC &&
++		    atomic64_cmpxchg(&agp_gs.last_summary_ns, last, now) == last)
++			dev_info(rdev->dev, "agp gart: %ld slow waits in the last 60 s, longest %d ms%s\n",
++				 atomic_long_xchg(&agp_gs.slow_since, 0),
++				 atomic_xchg(&agp_gs.max_wait_since, 0),
++				 test == 2 ? " (test)" : "");
++	}
++	return true;
++}
++
+ /* Before a real GART change. */
+ static void radeon_agp_gart_before(struct radeon_device *rdev,
+ 				   struct radeon_agp_ctx *c, int op,
+@@ -263,15 +489,19 @@ static void radeon_agp_gart_before(struct radeon_device *rdev,
+ 		if (c->mode >= 2) {
+ 			mutex_lock(&rdev->ring_lock);
+ 			c->locked = true;
++			c->t_lock = ktime_get_ns();
++			waited = radeon_agp_locked_wait(rdev);
++			goto bridge;
+ 		}
+-		/* without ring_lock this is 0004's wait: new work may start
+-		 * before the invalidate */
++		/* mode 1, without ring_lock: 0004's wait, bounded as in 0007
++		 * (new work may start before the invalidate, so the queue can
++		 * grow: no waiting on progress here) */
+ 		r = radeon_fence_wait_empty_timeout(rdev, RADEON_RING_TYPE_GFX_INDEX,
+ 				msecs_to_jiffies(max(READ_ONCE(radeon_agp_fence_timeout_ms), 1)));
+ 		if (r == 0) {
+-			/* a fence that doesn't come: log what the GPU says and
+-			 * go on to the drain and the bridge check rather than
+-			 * hold ring_lock (and X) forever */
++			/* (mode 1) a fence that doesn't come: log what the GPU
++			 * says and go on to the bridge check rather than wait
++			 * forever */
+ 			int g = RADEON_RING_TYPE_GFX_INDEX;
+ 
+ 			atomic_long_inc(&agp_gs.fence_timeouts);
+@@ -293,27 +523,9 @@ static void radeon_agp_gart_before(struct radeon_device *rdev,
+ 		}
+ 		if (waited && (RREG32(RADEON_RBBM_STATUS) & RADEON_RBBM_ACTIVE))
+ 			atomic_long_inc(&agp_gs.gui_active);
+-		if (waited && c->mode >= 2) {
+-			/* the fence's scratch write isn't the ring's end: let the
+-			 * CP fetch the rest and the engines go idle */
+-			int us = 0;
+-
+-			while ((RREG32(RADEON_CP_RB_RPTR) != RREG32(RADEON_CP_RB_WPTR) ||
+-				(RREG32(RADEON_RBBM_STATUS) & RADEON_RBBM_ACTIVE) ||
+-				!(RREG32(RADEON_MC_STATUS) & RADEON_MC_IDLE)) &&
+-			       us < CP_DRAIN_MAX_US) {
+-				udelay(1);
+-				us++;
+-			}
+-			if (us) {
+-				atomic_long_inc(&agp_gs.drain_spins);
+-				radeon_agp_max(&agp_gs.max_drain_us, us);
+-				if (us >= CP_DRAIN_MAX_US)
+-					atomic_long_inc(&agp_gs.drain_timeouts);
+-			}
+-		}
+ 	}
+ 
++bridge:
+ 	if (br) {
+ 		st = radeon_agp_uninorth_status(br);
+ 		if (!(st & UNI_N_STATUS_IDLE)) {
+@@ -337,6 +549,15 @@ static void radeon_agp_gart_before(struct radeon_device *rdev,
+ 		}
+ 		c->st_before = st;
+ 	}
++	/* 0008's proof: under ring_lock, the GPU must be idle here unless the
++	 * lockup detector ruled (waited false) */
++	if (c->locked && waited) {
++		if (RREG32(RADEON_CP_RB_RPTR) != RREG32(RADEON_CP_RB_WPTR) ||
++		    (RREG32(RADEON_RBBM_STATUS) & RADEON_RBBM_ACTIVE))
++			atomic_long_inc(&agp_gs.busy_at_inv);
++		else if (!(RREG32(RADEON_MC_STATUS) & RADEON_MC_IDLE))
++			atomic_long_inc(&agp_gs.mc_busy_at_inv);	/* a blink, as a rule */
++	}
+ }
+ 
+ static void radeon_agp_gart_after(struct radeon_device *rdev,
+@@ -355,8 +576,11 @@ static void radeon_agp_gart_after(struct radeon_device *rdev,
+ 	if (rbbm & RADEON_RBBM_ACTIVE)
+ 		atomic_long_inc(&agp_gs.work_arrived);
+ 	atomic64_set(&agp_gs.last_inv_ns, now);
+-	if (c->locked)
++	if (c->locked) {
++		radeon_agp_max(&agp_gs.max_hold_ms,
++			       (int)min_t(u64, div_u64(now - c->t_lock, NSEC_PER_MSEC), INT_MAX));
+ 		mutex_unlock(&rdev->ring_lock);
++	}
+ 
+ 	spin_lock(&agp_gs.hist_lock);
+ 	h = &agp_gs.hist[agp_gs.hist_next++ % AGP_HIST];
+@@ -466,6 +690,13 @@ static int radeon_agp_gart_show(struct seq_file *m, void *unused)
+ 		   atomic_long_read(&agp_gs.drain_spins),
+ 		   atomic_long_read(&agp_gs.drain_timeouts), atomic_read(&agp_gs.max_drain_us));
+ 	seq_printf(m, "fence_timeouts %ld\n", atomic_long_read(&agp_gs.fence_timeouts));
++	seq_printf(m, "mc_busy_at_inv %ld\n", atomic_long_read(&agp_gs.mc_busy_at_inv));
++	seq_printf(m, "slow_waits %ld\nmax_wait_ms %d\ndrain_long %ld\nmax_drain_long_ms %d\ndrain_busy %ld\nlost_fences %ld\nstalls %ld\nbusy_at_inv %ld\nmax_hold_ms %d\n",
++		   atomic_long_read(&agp_gs.slow_waits), atomic_read(&agp_gs.max_wait_ms),
++		   atomic_long_read(&agp_gs.drain_long), atomic_read(&agp_gs.max_drain_long_ms),
++		   atomic_long_read(&agp_gs.drain_busy), atomic_long_read(&agp_gs.lost_fences),
++		   atomic_long_read(&agp_gs.stalls), atomic_long_read(&agp_gs.busy_at_inv),
++		   atomic_read(&agp_gs.max_hold_ms));
+ 	seq_printf(m, "deadlk %ld\ngui_active_after_wait %ld\n",
+ 		   atomic_long_read(&agp_gs.deadlk), atomic_long_read(&agp_gs.gui_active));
+ 	seq_printf(m, "bad_entry %ld\nout_range %ld\nstatus_ever %08x\nlast_status %08x\n",
+@@ -537,6 +768,38 @@ static ssize_t radeon_agp_inv_storm_write(struct file *f, const char __user *ubu
+ 	return len;
+ }
+ 
++/*
++ * debugfs radeon_agp_fence_test (root), 0008: write "lost" or "slow". The next
++ * GART change under ring_lock then takes that branch once: "lost" waits as
++ * usual and then files the (idle) wait as a lost fence (its log line and
++ * counter); "slow" waits in 10 ms slices, so a GPU with work queued shows a
++ * slow wait. The lockup branch is the driver's own and isn't faked.
++ */
++static ssize_t radeon_agp_fence_test_write(struct file *f, const char __user *ubuf,
++					   size_t len, loff_t *pos)
++{
++	char buf[8];
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = 0;
++	if (sysfs_streq(buf, "lost"))
++		atomic_set(&agp_gs.fence_test, 1);
++	else if (sysfs_streq(buf, "slow"))
++		atomic_set(&agp_gs.fence_test, 2);
++	else
++		return -EINVAL;
++	return len;
++}
++
++static const struct file_operations radeon_agp_fence_test_fops = {
++	.owner = THIS_MODULE,
++	.write = radeon_agp_fence_test_write,
++	.llseek = default_llseek,
++};
++
+ static const struct file_operations radeon_agp_inv_storm_fops = {
+ 	.owner = THIS_MODULE,
+ 	.write = radeon_agp_inv_storm_write,
+@@ -1453,6 +1716,8 @@ static void radeon_ttm_debugfs_init(struct radeon_device *rdev)
+ 				    &radeon_agp_gart_fops);
+ 		debugfs_create_file("radeon_agp_inv_storm", 0200, root, rdev,
+ 				    &radeon_agp_inv_storm_fops);
++		debugfs_create_file("radeon_agp_fence_test", 0200, root, rdev,
++				    &radeon_agp_fence_test_fops);
+ 	}
+ #endif
+ 	ttm_resource_manager_create_debugfs(ttm_manager_type(&rdev->mman.bdev,
+-- 
+2.43.0
+

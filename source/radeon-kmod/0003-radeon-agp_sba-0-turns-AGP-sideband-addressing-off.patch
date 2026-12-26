@@ -1,0 +1,61 @@
+From ffbfbe410e922a437394885376023295541ea7b6 Mon Sep 17 00:00:00 2001
+From: MacOS93 G4 <g4@localhost>
+Date: Fri, 4 Dec 2026 01:56:39 -0700
+Subject: [PATCH] radeon: agp_sba=0 turns AGP sideband addressing off
+
+A test switch. On the eMac G4 (UniNorth 2 AGP, RV280) AGP 1x comes up
+with SBA on in both the bridge and the card, and a 1024x768 16-bit
+Render composite locks the GPU within seconds under AGP (not in PCI
+mode). agp_sba=0 masks AGPSTAT_SBA (bit 9) from the mode radeon asks
+the bridge for, so the next boot can tell whether SBA is involved.
+---
+ drivers/gpu/drm/radeon/radeon.h     | 1 +
+ drivers/gpu/drm/radeon/radeon_agp.c | 4 ++++
+ drivers/gpu/drm/radeon/radeon_drv.c | 4 ++++
+ 3 files changed, 9 insertions(+)
+
+diff --git a/drivers/gpu/drm/radeon/radeon.h b/drivers/gpu/drm/radeon/radeon.h
+index 527b9d1..b9687a9 100644
+--- a/drivers/gpu/drm/radeon/radeon.h
++++ b/drivers/gpu/drm/radeon/radeon.h
+@@ -94,6 +94,7 @@ extern int radeon_modeset;
+ extern int radeon_dynclks;
+ extern int radeon_r4xx_atom;
+ extern int radeon_agpmode;
++extern int radeon_agp_sba;
+ extern int radeon_vram_limit;
+ extern int radeon_gart_size;
+ extern int radeon_benchmarking;
+diff --git a/drivers/gpu/drm/radeon/radeon_agp.c b/drivers/gpu/drm/radeon/radeon_agp.c
+index 84cf71b..86d5399 100644
+--- a/drivers/gpu/drm/radeon/radeon_agp.c
++++ b/drivers/gpu/drm/radeon/radeon_agp.c
+@@ -327,6 +327,10 @@ int radeon_agp_init(struct radeon_device *rdev)
+ 	}
+ 
+ 	mode.mode &= ~RADEON_AGP_FW_MODE; /* disable fw */
++	if (radeon_agp_sba == 0) {
++		mode.mode &= ~(1 << 9); /* AGPSTAT_SBA: no sideband addressing */
++		DRM_INFO("AGP sideband addressing off (agp_sba=0)\n");
++	}
+ 	ret = radeon_agp_head_enable(rdev, mode);
+ 	if (ret) {
+ 		DRM_ERROR("Unable to enable AGP (mode = 0x%lx)\n", mode.mode);
+diff --git a/drivers/gpu/drm/radeon/radeon_drv.c b/drivers/gpu/drm/radeon/radeon_drv.c
+index 53d0605..d7a907d 100644
+--- a/drivers/gpu/drm/radeon/radeon_drv.c
++++ b/drivers/gpu/drm/radeon/radeon_drv.c
+@@ -166,6 +166,10 @@ module_param_named(vramlimit, radeon_vram_limit, int, 0600);
+ MODULE_PARM_DESC(agpmode, "AGP Mode (-1 == PCI)");
+ module_param_named(agpmode, radeon_agpmode, int, 0444);
+ 
++int radeon_agp_sba = -1;
++MODULE_PARM_DESC(agp_sba, "AGP sideband addressing (0 = off, -1 = as the bridge allows)");
++module_param_named(agp_sba, radeon_agp_sba, int, 0444);
++
+ MODULE_PARM_DESC(gartsize, "Size of PCIE/IGP gart to setup in megabytes (32, 64, etc., -1 = auto)");
+ module_param_named(gartsize, radeon_gart_size, int, 0600);
+ 
+-- 
+2.43.0
+
